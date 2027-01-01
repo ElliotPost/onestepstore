@@ -1,50 +1,138 @@
-"""The window: a Products tab for customers and a Manage tab for the owner."""
+"""The window: a Shop page for customers and a PIN-protected Owner page."""
 
-import tkinter as tk
+import sys
 from pathlib import Path
-from tkinter import filedialog, messagebox, ttk
 
-from PIL import Image, ImageDraw, ImageTk
+from PySide6.QtCore import QRectF, Qt
+from PySide6.QtGui import QColor, QIntValidator, QPainter, QPainterPath, QPalette, QPixmap
+from PySide6.QtWidgets import (
+    QAbstractItemView, QApplication, QButtonGroup, QDialog, QFileDialog, QFrame, QGridLayout,
+    QHBoxLayout, QHeaderView, QLabel, QLineEdit, QMainWindow, QMessageBox, QPushButton,
+    QScrollArea, QStackedWidget, QTableWidget, QTableWidgetItem, QVBoxLayout, QWidget,
+)
 
-from .store import Store, StoreError
+from .store import CURRENCY, OWNER_PIN, Store, StoreError, format_price
+from .theme import STYLE
 
-CARD_WIDTH = 230
-PICTURE = (180, 140)
-FONT = ("Segoe UI", 11)
-BOLD = ("Segoe UI", 13, "bold")
-IMAGE_TYPES = [("Pictures", "*.png *.jpg *.jpeg *.gif *.bmp *.webp"), ("All files", "*.*")]
+CARD_WIDTH = 232
+CARD_GAP = 16
+PICTURE = (200, 150)
+IMAGE_FILTER = "Pictures (*.png *.jpg *.jpeg *.gif *.bmp *.webp);;All files (*)"
 
 
-class ScrollFrame(ttk.Frame):
-    """A frame that scrolls up and down; put widgets inside `.body`."""
+def label(text="", name=None, wrap=False):
+    widget = QLabel()
+    widget.setTextFormat(Qt.PlainText)  # product names are never read as HTML
+    widget.setText(text)
+    widget.setWordWrap(wrap)
+    if name:
+        widget.setObjectName(name)
+    return widget
 
-    def __init__(self, parent):
-        super().__init__(parent)
-        self.canvas = tk.Canvas(self, highlightthickness=0, background="#f3f4f6")
-        bar = ttk.Scrollbar(self, orient="vertical", command=self.canvas.yview)
-        self.canvas.configure(yscrollcommand=bar.set)
-        bar.pack(side="right", fill="y")
-        self.canvas.pack(side="left", fill="both", expand=True)
-        self.body = ttk.Frame(self.canvas, style="Page.TFrame")
-        window = self.canvas.create_window(0, 0, window=self.body, anchor="nw")
-        self.body.bind(
-            "<Configure>",
-            lambda e: self.canvas.configure(scrollregion=(0, 0, e.width, e.height)),
+
+def button(text, clicked, name=None):
+    widget = QPushButton(text)
+    widget.setCursor(Qt.PointingHandCursor)
+    widget.setAutoDefault(False)
+    widget.clicked.connect(lambda _checked=False: clicked())
+    if name:
+        widget.setObjectName(name)
+    return widget
+
+
+def panel(name="panel", margin=20, spacing=10):
+    frame = QFrame()
+    frame.setObjectName(name)
+    layout = QVBoxLayout(frame)
+    layout.setContentsMargins(margin, margin, margin, margin)
+    layout.setSpacing(spacing)
+    return frame, layout
+
+
+def scroll_area(body):
+    area = QScrollArea()
+    area.setWidgetResizable(True)
+    area.setHorizontalScrollBarPolicy(Qt.ScrollBarAlwaysOff)
+    body.setObjectName("page")
+    area.setWidget(body)
+    return area
+
+
+def clear_layout(layout):
+    while layout.count():
+        item = layout.takeAt(0)
+        if item.widget():
+            item.widget().hide()
+            item.widget().deleteLater()
+
+
+def rounded_picture(path: Path | None) -> QPixmap:
+    result = QPixmap(*PICTURE)
+    result.fill(Qt.transparent)
+    painter = QPainter(result)
+    painter.setRenderHints(QPainter.Antialiasing | QPainter.SmoothPixmapTransform)
+    shape = QPainterPath()
+    shape.addRoundedRect(QRectF(0, 0, *PICTURE), 12, 12)
+    painter.setClipPath(shape)
+    painter.fillRect(result.rect(), QColor("#eef0f6"))
+    source = QPixmap(str(path)) if path else QPixmap()
+    if source.isNull():
+        painter.setPen(QColor("#8a90a2"))
+        painter.drawText(result.rect(), Qt.AlignCenter, "No picture")
+    else:
+        source = source.scaled(*PICTURE, Qt.KeepAspectRatio, Qt.SmoothTransformation)
+        painter.drawPixmap(
+            (PICTURE[0] - source.width()) // 2, (PICTURE[1] - source.height()) // 2, source
         )
-        self.canvas.bind("<Configure>", lambda e: self.canvas.itemconfigure(window, width=e.width))
-        for event in ("<MouseWheel>", "<Button-4>", "<Button-5>"):
-            self.bind_all(event, self._wheel, add="+")
-
-    def _wheel(self, event):
-        if not str(event.widget).startswith(str(self)):
-            return
-        if self.body.winfo_height() <= self.canvas.winfo_height():
-            return
-        up = event.num == 4 or getattr(event, "delta", 0) > 0
-        self.canvas.yview_scroll(-1 if up else 1, "units")
+    painter.end()
+    return result
 
 
-class StoreApp(tk.Tk):
+class PinDialog(QDialog):
+    """A number pad that works with a finger, a mouse or the keyboard."""
+
+    def __init__(self, parent=None):
+        super().__init__(parent)
+        self.setWindowTitle("Owner PIN")
+        layout = QVBoxLayout(self)
+        layout.setContentsMargins(28, 24, 28, 24)
+        layout.setSpacing(12)
+        layout.addWidget(label("Enter owner PIN", "heading"), alignment=Qt.AlignCenter)
+        self.field = QLineEdit()
+        self.field.setEchoMode(QLineEdit.Password)
+        self.field.setMaxLength(len(OWNER_PIN))
+        self.field.setAlignment(Qt.AlignCenter)
+        self.field.setObjectName("pin")
+        self.field.textChanged.connect(self._check)
+        layout.addWidget(self.field)
+        self.message = label(" ", "error")
+        layout.addWidget(self.message, alignment=Qt.AlignCenter)
+        pad = QGridLayout()
+        pad.setSpacing(8)
+        for index, key in enumerate("123456789"):
+            pad.addWidget(self._key(key), index // 3, index % 3)
+        pad.addWidget(button("Cancel", self.reject, "key"), 3, 0)
+        pad.addWidget(self._key("0"), 3, 1)
+        pad.addWidget(button("⌫", self.field.backspace, "key"), 3, 2)
+        layout.addLayout(pad)
+        self.field.setFocus()
+
+    def _key(self, digit):
+        widget = button(digit, lambda: self.field.insert(digit), "key")
+        widget.setFocusPolicy(Qt.NoFocus)
+        return widget
+
+    def _check(self, text):
+        if text == OWNER_PIN:
+            self.accept()
+        elif len(text) == len(OWNER_PIN):
+            self.field.clear()
+            self.message.setText("Wrong PIN, try again.")
+        elif text:
+            self.message.setText(" ")
+
+
+class StoreApp(QMainWindow):
     def __init__(self, store: Store):
         super().__init__()
         self.store = store
@@ -54,286 +142,367 @@ class StoreApp(tk.Tk):
         self.columns = 0
         self.editing: int | None = None
         self.picture_path: str | None = None
-        self._pictures = {}
 
-        self.title("One Step Store")
-        self.geometry("1100x720")
-        self.minsize(900, 600)
-        self._style()
+        self.setWindowTitle("One Step Store")
+        self.resize(1200, 760)
+        self.setMinimumSize(960, 640)
 
-        self.tabs = ttk.Notebook(self)
-        self.tabs.pack(fill="both", expand=True)
-        self.shop_tab = ttk.Frame(self.tabs)
-        self.manage_tab = ttk.Frame(self.tabs, padding=20)
-        self.tabs.add(self.shop_tab, text="Products")
-        self.tabs.add(self.manage_tab, text="Add / manage")
-        self._build_shop()
-        self._build_manage()
+        root = QWidget()
+        root.setObjectName("page")
+        layout = QVBoxLayout(root)
+        layout.setContentsMargins(0, 0, 0, 0)
+        layout.setSpacing(0)
+        layout.addWidget(self._build_header())
+        self.pages = QStackedWidget()
+        self.pages.addWidget(self._build_shop())
+        self.pages.addWidget(self._build_owner())
+        layout.addWidget(self.pages)
+        self.setCentralWidget(root)
         self.refresh()
-        if not self.products:
-            self.tabs.select(self.manage_tab)
 
-    def _style(self):
-        style = ttk.Style(self)
-        style.theme_use("clam")
-        self.option_add("*Font", FONT)
-        style.configure(".", font=FONT)
-        style.configure("TNotebook.Tab", padding=(24, 10), font=BOLD)
-        style.configure("TButton", padding=(12, 8))
-        style.configure("Big.TButton", padding=(12, 14), font=BOLD)
-        style.configure("Title.TLabel", font=BOLD)
-        style.configure("Page.TFrame", background="#f3f4f6")
-        style.configure("Page.TLabel", background="#f3f4f6")
-        style.configure("Treeview", rowheight=30)
+    # ---------- dialogs ----------
 
-    # ---------- Products tab (customers) ----------
+    def _message(self, title, text, buttons):
+        box = QMessageBox(self)
+        box.setWindowTitle(title)
+        box.setTextFormat(Qt.PlainText)
+        box.setText(text)
+        box.setStandardButtons(buttons)
+        return box.exec()
+
+    def notify(self, title, text):
+        self._message(title, text, QMessageBox.Ok)
+
+    def ask(self, title, text) -> bool:
+        return self._message(title, text, QMessageBox.Yes | QMessageBox.No) == QMessageBox.Yes
+
+    def ask_pin(self) -> bool:
+        return PinDialog(self).exec() == QDialog.Accepted
+
+    # ---------- header and page switching ----------
+
+    def _build_header(self):
+        header = QFrame()
+        header.setObjectName("header")
+        row = QHBoxLayout(header)
+        row.setContentsMargins(24, 12, 24, 12)
+        row.addWidget(label("One Step Store", "brand"))
+        row.addStretch()
+        group = QButtonGroup(self)
+        self.shop_button = button("Shop", self.show_shop, "nav")
+        self.owner_button = button("🔒 Owner", self.show_owner, "nav")
+        for nav in (self.shop_button, self.owner_button):
+            nav.setCheckable(True)
+            group.addButton(nav)
+            row.addWidget(nav)
+        self.shop_button.setChecked(True)
+        return header
+
+    def show_shop(self):
+        """Leaving the owner page locks it again."""
+        self.reset_form()
+        self.pages.setCurrentIndex(0)
+        self.shop_button.setChecked(True)
+
+    def show_owner(self):
+        if self.pages.currentIndex() != 1:
+            if not self.ask_pin():
+                self.shop_button.setChecked(True)
+                return
+            self.pages.setCurrentIndex(1)
+        self.owner_button.setChecked(True)
+
+    # ---------- Shop page (customers) ----------
 
     def _build_shop(self):
-        side = ttk.Frame(self.shop_tab, padding=16, width=320)
-        side.pack(side="right", fill="y")
-        side.pack_propagate(False)
-        ttk.Label(side, text="Your order", style="Title.TLabel").pack(anchor="w")
+        page = QWidget()
+        row = QHBoxLayout(page)
+        row.setContentsMargins(8, 8, 20, 20)
+        row.setSpacing(12)
 
-        # Buttons are packed first so a long order can never push them off screen.
-        ttk.Button(side, text="Clear", command=self.clear_cart).pack(side="bottom", fill="x")
-        self.confirm_button = ttk.Button(
-            side, text="Confirm order", style="Big.TButton", command=self.confirm_order
-        )
-        self.confirm_button.pack(side="bottom", fill="x", pady=8)
-        self.total_label = ttk.Label(side, style="Title.TLabel")
-        self.total_label.pack(side="bottom", anchor="w")
+        body = QWidget()
+        self.grid = QGridLayout(body)
+        self.grid.setContentsMargins(12, 12, 12, 12)
+        self.grid.setSpacing(CARD_GAP)
+        self.grid.setAlignment(Qt.AlignTop | Qt.AlignLeft)
+        self.grid_scroll = scroll_area(body)
+        row.addWidget(self.grid_scroll, 1)
 
-        self.summary = ttk.Treeview(side, columns=("qty", "left"), selectmode="none")
-        self.summary.heading("#0", text="Product", anchor="w")
-        self.summary.heading("qty", text="Qty")
-        self.summary.heading("left", text="Left after")
-        self.summary.column("#0", width=140)
-        self.summary.column("qty", width=50, anchor="center")
-        self.summary.column("left", width=90, anchor="center")
-        self.summary.pack(fill="both", expand=True, pady=10)
+        side, layout = panel()
+        side.setFixedWidth(340)
+        layout.addWidget(label("Your order", "heading"))
+        lines = QWidget()
+        lines.setObjectName("plain")
+        self.order_lines = QVBoxLayout(lines)
+        self.order_lines.setContentsMargins(0, 0, 0, 0)
+        self.order_lines.setSpacing(8)
+        self.order_lines.setAlignment(Qt.AlignTop)
+        area = QScrollArea()
+        area.setWidgetResizable(True)
+        area.setHorizontalScrollBarPolicy(Qt.ScrollBarAlwaysOff)
+        area.setWidget(lines)
+        layout.addWidget(area, 1)
 
-        self.grid_area = ScrollFrame(self.shop_tab)
-        self.grid_area.pack(side="left", fill="both", expand=True)
-        self.grid_area.canvas.bind("<Configure>", self._on_resize, add="+")
+        totals = QHBoxLayout()
+        self.count_label = label(name="muted")
+        self.total_label = label(name="total")
+        totals.addWidget(self.count_label, alignment=Qt.AlignBottom)
+        totals.addStretch()
+        totals.addWidget(self.total_label)
+        layout.addLayout(totals)
+        self.confirm_button = button("Confirm order", self.confirm_order, "primary")
+        layout.addWidget(self.confirm_button)
+        self.clear_button = button("Clear", self.clear_cart, "quiet")
+        layout.addWidget(self.clear_button)
+        row.addWidget(side)
+        return page
 
-    def _on_resize(self, event):
-        if max(1, event.width // CARD_WIDTH) != self.columns:
+    def _column_count(self):
+        # Leave room for the margins and the scrollbar.
+        return max(1, (self.grid_scroll.width() - 36 + CARD_GAP) // (CARD_WIDTH + CARD_GAP))
+
+    def resizeEvent(self, event):
+        super().resizeEvent(event)
+        self._reflow()
+
+    def showEvent(self, event):
+        super().showEvent(event)
+        self.centralWidget().layout().activate()
+        self._reflow()
+
+    def _reflow(self):
+        if self._column_count() != self.columns:
             self._draw_cards()
 
-    def _picture(self, path: Path | None):
-        if path not in self._pictures:
-            canvas = Image.new("RGB", PICTURE, "#e5e7eb")
-            try:
-                if path is None:
-                    raise OSError
-                with Image.open(path) as source:
-                    picture = source.convert("RGBA")
-                picture.thumbnail(PICTURE)
-                offset = ((PICTURE[0] - picture.width) // 2, (PICTURE[1] - picture.height) // 2)
-                canvas.paste(picture, offset, picture)
-            except OSError:
-                ImageDraw.Draw(canvas).text(
-                    (PICTURE[0] / 2, PICTURE[1] / 2), "No picture", fill="#6b7280", anchor="mm"
-                )
-            self._pictures[path] = ImageTk.PhotoImage(canvas)
-        return self._pictures[path]
-
     def _draw_cards(self):
-        body = self.grid_area.body
-        for child in body.winfo_children():
-            child.destroy()
+        clear_layout(self.grid)
         self.cards = {}
-        self.columns = max(1, self.grid_area.canvas.winfo_width() // CARD_WIDTH)
+        self.columns = self._column_count()
         if not self.products:
-            ttk.Label(
-                body, text="No products yet. Add one in the “Add / manage” tab.", style="Page.TLabel"
-            ).grid(padx=24, pady=24)
-            return
+            self.grid.addWidget(label("No products yet. The owner can add some.", "muted"), 0, 0)
         for index, product in enumerate(self.products.values()):
-            card = ttk.Frame(body, padding=12, relief="solid", borderwidth=1)
-            card.grid(row=index // self.columns, column=index % self.columns,
-                      padx=8, pady=8, sticky="nsew")
-            ttk.Label(card, image=self._picture(product.image)).pack()
-            ttk.Label(card, text=product.name, style="Title.TLabel",
-                      wraplength=PICTURE[0], justify="center").pack(pady=(8, 0))
-            left = ttk.Label(card)
-            left.pack(pady=(2, 8))
-
-            row = ttk.Frame(card)
-            row.pack(side="bottom")
-            minus = ttk.Button(row, text="−", width=3,
-                               command=lambda p=product.id: self.change(p, -1))
-            amount = tk.StringVar()
-            entry = ttk.Entry(row, textvariable=amount, width=5, justify="center", font=BOLD)
-            plus = ttk.Button(row, text="+", width=3,
-                              command=lambda p=product.id: self.change(p, 1))
-            for widget in (minus, entry, plus):
-                widget.pack(side="left", padx=3)
-            for event in ("<Return>", "<FocusOut>"):
-                entry.bind(event, lambda e, p=product.id: self.typed_amount(p))
-            self.cards[product.id] = (left, minus, entry, plus, amount)
+            self.grid.addWidget(self._card(product), index // self.columns, index % self.columns)
         self._update_amounts()
+
+    def _card(self, product):
+        card, layout = panel("card", margin=15, spacing=8)
+        card.setFixedWidth(CARD_WIDTH)
+        picture = QLabel()
+        picture.setPixmap(rounded_picture(product.image))
+        layout.addWidget(picture, alignment=Qt.AlignCenter)
+        layout.addWidget(label(product.name, "name", wrap=True))
+        layout.addWidget(label(format_price(product.price_cents), "price"))
+        left = label()
+        layout.addWidget(left)
+        layout.addStretch()
+
+        row = QHBoxLayout()
+        minus = button("−", lambda: self.change(product.id, -1), "step")
+        entry = QLineEdit()
+        entry.setValidator(QIntValidator(0, 9_999_999, entry))
+        entry.setAlignment(Qt.AlignCenter)
+        entry.textEdited.connect(lambda text: self.typed_amount(product.id, text))
+        entry.editingFinished.connect(self._update_amounts)
+        plus = button("+", lambda: self.change(product.id, 1), "step")
+        for widget in (minus, entry, plus):
+            row.addWidget(widget)
+        layout.addLayout(row)
+        self.cards[product.id] = (left, minus, entry, plus)
+        return card
 
     def change(self, product_id: int, step: int):
         self.set_amount(product_id, self.cart.get(product_id, 0) + step)
 
-    def typed_amount(self, product_id: int):
-        if product_id not in self.cards:
-            return
-        text = self.cards[product_id][4].get().strip()
-        try:
-            amount = int(text or 0)
-        except ValueError:
-            amount = self.cart.get(product_id, 0)
-        self.set_amount(product_id, amount)
+    def typed_amount(self, product_id: int, text: str):
+        digits = "".join(c for c in text if c in "0123456789")
+        self.set_amount(product_id, int(digits or 0), typing=not digits)
 
-    def set_amount(self, product_id: int, amount: int):
+    def set_amount(self, product_id: int, amount: int, typing=False):
         amount = max(0, min(amount, self.products[product_id].quantity))
         if amount:
             self.cart[product_id] = amount
         else:
             self.cart.pop(product_id, None)
-        self._update_amounts()
+        self._update_amounts(keep_empty=product_id if typing else None)
 
     def clear_cart(self):
         self.cart.clear()
         self._update_amounts()
 
-    def _update_amounts(self):
-        for product_id, (left, minus, entry, plus, amount) in self.cards.items():
+    def cart_total(self) -> int:
+        return sum(self.products[p].price_cents * n for p, n in self.cart.items())
+
+    def _update_amounts(self, keep_empty=None):
+        for product_id, (left, minus, entry, plus) in self.cards.items():
             stock = self.products[product_id].quantity
             chosen = self.cart.get(product_id, 0)
-            left.configure(
-                text=f"{stock - chosen} left" if stock else "Sold out",
-                foreground="#b91c1c" if stock == 0 else "#15803d",
-            )
-            amount.set(str(chosen))
-            minus.state(["!disabled" if chosen else "disabled"])
-            plus.state(["!disabled" if chosen < stock else "disabled"])
-            entry.state(["!disabled" if stock else "disabled"])
-        self.summary.delete(*self.summary.get_children())
+            remaining = stock - chosen
+            state = "out" if not stock else "low" if remaining <= 5 else "ok"
+            left.setText(f"{remaining} left" if stock else "Sold out")
+            if left.objectName() != state:
+                left.setObjectName(state)
+                left.style().unpolish(left)
+                left.style().polish(left)
+            if product_id != keep_empty:  # let someone erase the box and type again
+                entry.setText(str(chosen))
+            minus.setEnabled(chosen > 0)
+            plus.setEnabled(chosen < stock)
+            entry.setEnabled(stock > 0)
+        self._draw_order()
+
+    def _draw_order(self):
+        clear_layout(self.order_lines)
+        if not self.cart:
+            self.order_lines.addWidget(label("Tap + to add something.", "muted"))
         for product_id, chosen in self.cart.items():
             product = self.products[product_id]
-            self.summary.insert("", "end", text=product.name,
-                                values=(chosen, product.quantity - chosen))
-        self.total_label.configure(text=f"Total items: {sum(self.cart.values())}")
-        self.confirm_button.state(["!disabled" if self.cart else "disabled"])
+            line, layout = panel("line", margin=12, spacing=4)
+            top = QHBoxLayout()
+            top.addWidget(label(product.name, "name", wrap=True), 1)
+            top.addWidget(label(format_price(product.price_cents * chosen), "name"),
+                          alignment=Qt.AlignTop)
+            layout.addLayout(top)
+            detail = (f"{chosen} × {format_price(product.price_cents)}  ·  "
+                      f"{product.quantity - chosen} left after")
+            layout.addWidget(label(detail, "muted"))
+            self.order_lines.addWidget(line)
+        count = sum(self.cart.values())
+        self.count_label.setText(f"{count} item{'' if count == 1 else 's'}")
+        self.total_label.setText(format_price(self.cart_total()))
+        self.confirm_button.setEnabled(bool(self.cart))
+        self.clear_button.setEnabled(bool(self.cart))
 
     def confirm_order(self):
-        focused = self.focus_get()  # count a number that was typed but not yet entered
-        for product_id, card in list(self.cards.items()):
-            if card[2] is focused:
-                self.typed_amount(product_id)
         if not self.cart:
             return
-        lines = "\n".join(f"{n} × {self.products[p].name}" for p, n in self.cart.items())
-        if not messagebox.askyesno("Confirm order", f"{lines}\n\nConfirm this order?", parent=self):
+        lines = "\n".join(
+            f"{n} × {self.products[p].name}  —  {format_price(self.products[p].price_cents * n)}"
+            for p, n in self.cart.items()
+        )
+        total = format_price(self.cart_total())
+        if not self.ask("Confirm order", f"{lines}\n\nTotal: {total}\n\nConfirm this order?"):
             return
         try:
-            self.store.checkout(self.cart)
+            paid = self.store.checkout(self.cart)
         except StoreError as error:
-            messagebox.showerror("Order not saved", str(error), parent=self)
+            self.notify("Order not saved", str(error))
             self.refresh()
             return
         self.cart.clear()
         self.refresh()
-        messagebox.showinfo("Thank you", "Order confirmed.", parent=self)
+        self.notify("Thank you", f"Order confirmed. Total: {format_price(paid)}")
 
-    # ---------- Manage tab (owner) ----------
+    # ---------- Owner page ----------
 
-    def _build_manage(self):
-        form = ttk.Frame(self.manage_tab, width=340)
-        form.pack(side="left", fill="y", padx=(0, 24))
-        self.form_title = ttk.Label(form, style="Title.TLabel")
-        self.form_title.pack(anchor="w", pady=(0, 12))
+    def _build_owner(self):
+        page = QWidget()
+        row = QHBoxLayout(page)
+        row.setContentsMargins(20, 20, 20, 20)
+        row.setSpacing(20)
 
-        self.name_var, self.quantity_var = tk.StringVar(), tk.StringVar()
-        ttk.Label(form, text="Product name").pack(anchor="w")
-        self.name_entry = ttk.Entry(form, textvariable=self.name_var, width=32)
-        self.name_entry.pack(fill="x", pady=(2, 12))
-        ttk.Label(form, text="Quantity in stock").pack(anchor="w")
-        quantity_entry = ttk.Entry(form, textvariable=self.quantity_var)
-        quantity_entry.pack(fill="x", pady=(2, 12))
-        for entry in (self.name_entry, quantity_entry):
-            entry.bind("<Return>", lambda e: self.save_product())
+        form, layout = panel()
+        form.setFixedWidth(360)
+        self.form_title = label(name="heading")
+        layout.addWidget(self.form_title)
+        self.name_field, self.quantity_field, self.price_field = (QLineEdit() for _ in range(3))
+        for text, field in (("Product name", self.name_field),
+                            ("Quantity in stock", self.quantity_field),
+                            (f"Price each ({CURRENCY})", self.price_field)):
+            layout.addWidget(label(text, "muted"))
+            layout.addWidget(field)
+            field.returnPressed.connect(self.save_product)
+        layout.addWidget(button("Choose picture (optional)", self.choose_picture))
+        self.picture_label = label(name="muted", wrap=True)
+        layout.addWidget(self.picture_label)
+        layout.addStretch()
+        self.save_button = button("", self.save_product, "primary")
+        layout.addWidget(self.save_button)
+        layout.addWidget(button("Cancel / clear", self.reset_form, "quiet"))
+        row.addWidget(form)
 
-        ttk.Button(form, text="Choose picture (optional)", command=self.choose_picture).pack(fill="x")
-        self.picture_label = ttk.Label(form, wraplength=320)
-        self.picture_label.pack(anchor="w", pady=(4, 16))
-        self.save_button = ttk.Button(form, style="Big.TButton", command=self.save_product)
-        self.save_button.pack(fill="x")
-        ttk.Button(form, text="Cancel / clear", command=self.reset_form).pack(fill="x", pady=8)
-
-        right = ttk.Frame(self.manage_tab)
-        right.pack(side="left", fill="both", expand=True)
-        ttk.Label(right, text="Your products", style="Title.TLabel").pack(anchor="w")
-        buttons = ttk.Frame(right)
-        buttons.pack(side="bottom", fill="x")
-        ttk.Button(buttons, text="Edit / restock", command=self.edit_selected).pack(side="left")
-        ttk.Button(buttons, text="Delete", command=self.delete_selected).pack(side="left", padx=8)
-        self.table = ttk.Treeview(right, columns=("qty",), selectmode="browse")
-        self.table.heading("#0", text="Product", anchor="w")
-        self.table.heading("qty", text="In stock")
-        self.table.column("qty", width=120, anchor="center", stretch=False)
-        self.table.pack(fill="both", expand=True, pady=10)
-        self.table.bind("<Double-1>", lambda e: self.edit_selected())
+        right, layout = panel()
+        layout.addWidget(label("Your products", "heading"))
+        self.table = QTableWidget(0, 3)
+        self.table.setHorizontalHeaderLabels(["Product", "In stock", "Price"])
+        self.table.verticalHeader().hide()
+        self.table.verticalHeader().setDefaultSectionSize(44)
+        header = self.table.horizontalHeader()
+        header.setDefaultAlignment(Qt.AlignLeft | Qt.AlignVCenter)
+        header.setSectionResizeMode(0, QHeaderView.Stretch)
+        header.setDefaultSectionSize(120)
+        self.table.setSelectionBehavior(QAbstractItemView.SelectRows)
+        self.table.setSelectionMode(QAbstractItemView.SingleSelection)
+        self.table.setEditTriggers(QAbstractItemView.NoEditTriggers)
+        self.table.setShowGrid(False)
+        self.table.cellDoubleClicked.connect(lambda *_: self.edit_selected())
+        layout.addWidget(self.table)
+        buttons = QHBoxLayout()
+        buttons.addWidget(button("Edit / restock", self.edit_selected))
+        buttons.addWidget(button("Delete", self.delete_selected, "danger"))
+        buttons.addStretch()
+        layout.addLayout(buttons)
+        row.addWidget(right, 1)
         self.reset_form()
+        return page
 
     def choose_picture(self):
-        path = filedialog.askopenfilename(parent=self, title="Choose a picture", filetypes=IMAGE_TYPES)
+        path, _ = QFileDialog.getOpenFileName(self, "Choose a picture", "", IMAGE_FILTER)
         if path:
             self.picture_path = path
-            self.picture_label.configure(text=Path(path).name)
+            self.picture_label.setText(Path(path).name)
 
     def reset_form(self):
         self.editing = None
         self.picture_path = None
-        self.name_var.set("")
-        self.quantity_var.set("")
-        self.picture_label.configure(text="No picture chosen")
-        self.form_title.configure(text="Add a product")
-        self.save_button.configure(text="Add product")
+        for field in (self.name_field, self.quantity_field, self.price_field):
+            field.clear()
+        self.picture_label.setText("No picture chosen")
+        self.form_title.setText("Add a product")
+        self.save_button.setText("Add product")
 
     def save_product(self):
-        values = (self.name_var.get(), self.quantity_var.get(), self.picture_path)
+        values = (self.name_field.text(), self.quantity_field.text(),
+                  self.price_field.text(), self.picture_path)
+        adding = self.editing is None
         try:
-            if self.editing is None:
+            if adding:
                 self.store.add_product(*values)
             else:
                 self.store.update_product(self.editing, *values)
         except StoreError as error:
-            messagebox.showerror("Check the product", str(error), parent=self)
+            self.notify("Check the product", str(error))
             return
         self.reset_form()
         self.refresh()
-        self.tabs.select(self.shop_tab)
+        if adding:  # editing stays here, so several can be restocked in a row
+            self.show_shop()
 
     def _selected(self):
-        selection = self.table.selection()
-        if not selection:
-            messagebox.showinfo("Pick a product", "Click a product in the list first.", parent=self)
+        rows = self.table.selectionModel().selectedRows()
+        if not rows:
+            self.notify("Pick a product", "Click a product in the list first.")
             return None
-        return self.products[int(selection[0])]
+        return self.products[self.table.item(rows[0].row(), 0).data(Qt.UserRole)]
 
     def edit_selected(self):
         product = self._selected()
         if product:
             self.reset_form()
             self.editing = product.id
-            self.name_var.set(product.name)
-            self.quantity_var.set(str(product.quantity))
-            self.picture_label.configure(
-                text="Keeping current picture" if product.image else "No picture chosen"
+            self.name_field.setText(product.name)
+            self.quantity_field.setText(str(product.quantity))
+            self.price_field.setText(f"{product.price_cents // 100}.{product.price_cents % 100:02d}")
+            self.picture_label.setText(
+                "Keeping current picture" if product.image else "No picture chosen"
             )
-            self.form_title.configure(text="Edit product")
-            self.save_button.configure(text="Save changes")
-            self.name_entry.focus_set()
+            self.form_title.setText("Edit product")
+            self.save_button.setText("Save changes")
+            self.name_field.setFocus()
 
     def delete_selected(self):
         product = self._selected()
-        if product and messagebox.askyesno(
-            "Delete product", f"Delete “{product.name}”? This cannot be undone.",
-            icon="warning", parent=self,
+        if product and self.ask(
+            "Delete product", f"Delete “{product.name}”? This cannot be undone."
         ):
             self.store.delete_product(product.id)
             if self.editing == product.id:
@@ -343,7 +512,7 @@ class StoreApp(tk.Tk):
     # ---------- shared ----------
 
     def refresh(self):
-        """Reload from disk and redraw both tabs."""
+        """Reload from disk and redraw both pages."""
         self.products = {p.id: p for p in self.store.products()}
         self.cart = {
             p: min(n, self.products[p].quantity)
@@ -351,11 +520,34 @@ class StoreApp(tk.Tk):
             if p in self.products and self.products[p].quantity
         }
         self._draw_cards()
-        self.table.delete(*self.table.get_children())
-        for product in self.products.values():
-            self.table.insert("", "end", iid=str(product.id), text=product.name,
-                              values=(product.quantity,))
+        self.table.setRowCount(len(self.products))
+        for row, product in enumerate(self.products.values()):
+            cells = (product.name, str(product.quantity), format_price(product.price_cents))
+            for column, text in enumerate(cells):
+                item = QTableWidgetItem(text)
+                if column == 0:
+                    item.setData(Qt.UserRole, product.id)
+                self.table.setItem(row, column, item)
+        self.table.clearSelection()
+
+
+def apply_theme(app: QApplication):
+    app.setStyle("Fusion")
+    palette = QPalette()  # set every colour, so Windows dark mode can't mix in
+    for role, colour in (
+        (QPalette.Window, "#f5f6fa"), (QPalette.Base, "#ffffff"), (QPalette.Button, "#ffffff"),
+        (QPalette.Text, "#1c2033"), (QPalette.WindowText, "#1c2033"),
+        (QPalette.ButtonText, "#1c2033"), (QPalette.Highlight, "#4f46e5"),
+        (QPalette.HighlightedText, "#ffffff"), (QPalette.PlaceholderText, "#8a90a2"),
+    ):
+        palette.setColor(role, QColor(colour))
+    app.setPalette(palette)
+    app.setStyleSheet(STYLE)
 
 
 def main():
-    StoreApp(Store()).mainloop()
+    app = QApplication(sys.argv)
+    apply_theme(app)
+    window = StoreApp(Store())
+    window.show()
+    sys.exit(app.exec())

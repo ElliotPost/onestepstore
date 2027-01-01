@@ -2,10 +2,13 @@
 
 A small offline stock and ordering program for a local shop computer.
 
-- **Add / manage** tab: the owner adds a product (name, quantity, optional picture),
-  restocks, edits or deletes it.
-- **Products** tab: a customer picks products and amounts, then presses
+- **Shop** page: a customer picks products and amounts, sees the total, then presses
   **Confirm order**. The ordered amounts are subtracted and saved.
+- **Owner** page (PIN protected): add a product (name, quantity, price, optional
+  picture), restock, edit or delete it. Going back to Shop locks it again.
+
+The PIN (`OWNER_PIN`) and currency sign (`CURRENCY`) are set near the top of
+`onestepstore/store.py`.
 
 ## Running it on Windows
 
