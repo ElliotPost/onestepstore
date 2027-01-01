@@ -59,7 +59,7 @@ class AppTests(unittest.TestCase):
         self.window.typed_amount(product, "")
         self.assertEqual(self.window.cart, {})
         self.window.typed_amount(product, "4")
-        self.assertEqual(self.window.total_label.text(), "$5.00")
+        self.assertEqual(self.window.total_label.text(), "₹5.00")
         self.window.confirm_order()
         self.assertEqual(self.store.products()[0].quantity, 6)
         self.assertEqual(self.window.cart, {})

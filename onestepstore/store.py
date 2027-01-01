@@ -14,7 +14,7 @@ from PIL import Image, ImageOps
 MAX_QUANTITY = 1_000_000
 IMAGE_SIZE = (600, 600)
 MAX_PRICE_CENTS = 100_000_000
-CURRENCY = "$"
+CURRENCY = "₹"
 OWNER_PIN = "1202"
 
 
@@ -64,7 +64,12 @@ def parse_price(text) -> int:
 
 
 def format_price(cents: int) -> str:
-    return f"{CURRENCY}{cents // 100:,}.{cents % 100:02d}"
+    rupees = str(cents // 100)
+    head, tail = rupees[:-3], rupees[-3:]
+    if head:  # Indian grouping: 12,34,567
+        head = re.sub(r"(?<=[0-9])(?=(?:[0-9]{2})+$)", ",", head)
+        rupees = f"{head},{tail}"
+    return f"{CURRENCY}{rupees}.{cents % 100:02d}"
 
 
 class Store:

@@ -29,9 +29,11 @@ class StoreTests(unittest.TestCase):
         gum = self.store.add_product("Gum", 10, "0.10")
         milk = self.store.add_product("Milk", 10, "1,5")
         self.assertEqual(self.store.checkout({gum: 3, milk: 2}), 330)
-        self.assertEqual(format_price(330), "$3.30")
+        self.assertEqual(format_price(330), "₹3.30")
+        self.assertEqual(format_price(100_000), "₹1,000.00")
+        self.assertEqual(format_price(123_456_789), "₹12,34,567.89")
         self.assertEqual(parse_price("2"), 200)
-        for bad in ("", "-1", "1.234", "1,000", "abc", "$2"):
+        for bad in ("", "-1", "1.234", "1,000", "abc", "₹2"):
             with self.assertRaises(StoreError):
                 parse_price(bad)
 
