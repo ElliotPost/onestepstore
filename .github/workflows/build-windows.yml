@@ -1,0 +1,31 @@
+name: Build Windows program
+
+on:
+  push:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.13"
+      - run: pip install -r requirements.txt pyinstaller
+      - run: python -m unittest discover -v
+      - run: pyinstaller --onefile --windowed --name OneStepStore main.py
+      - name: Check the built program starts
+        shell: pwsh
+        run: |
+          $app = Start-Process dist/OneStepStore.exe -PassThru
+          Start-Sleep -Seconds 20
+          if ($app.HasExited) { throw "The program closed on its own" }
+          taskkill /F /T /PID $app.Id
+      - uses: actions/upload-artifact@v4
+        with:
+          name: OneStepStore-windows
+          path: dist/OneStepStore.exe
